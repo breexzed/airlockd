@@ -55,6 +55,10 @@ func run(args []string, stdout, stderr io.Writer, nowFn func() time.Time) int {
 		return runKeygen(args[1:], stdout, stderr)
 	case "emit":
 		return runEmit(args[1:], stdout, stderr, nowFn)
+	case "serve":
+		return runServe(args[1:], stdout, stderr, nowFn)
+	case "request":
+		return runRequest(args[1:], stdout, stderr, nowFn)
 	default:
 		fmt.Fprintf(stderr, "error: unknown subcommand %q\n\n", args[0])
 		writeRootUsage(stderr)
@@ -71,6 +75,8 @@ func writeRootUsage(w io.Writer) {
 	fmt.Fprintln(w, "Subcommands:")
 	fmt.Fprintln(w, "  keygen   Generate an Ed25519 host keypair (PEM, 0600 private / 0644 public)")
 	fmt.Fprintln(w, "  emit     Run configured checks and emit a view-scoped signed receipt to stdout")
+	fmt.Fprintln(w, "  serve    Run networked HTTP/Unix-socket daemon with Ed25519 caller authentication")
+	fmt.Fprintln(w, "  request  Send a signed discover or disclose request to a running airlockd server")
 	fmt.Fprintln(w)
 	fmt.Fprintln(w, "Run 'airlockd <subcommand> --help' for subcommand flags and examples.")
 }
