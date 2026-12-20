@@ -213,6 +213,9 @@ func CheckPolicy(verified VerifiedReceipt, policy VerifyPolicy) PolicyResult {
 	}
 
 	for _, key := range policy.RequiredTrue {
+		if failedKeys[key] {
+			continue
+		}
 		checkTrue(key)
 	}
 

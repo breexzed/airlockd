@@ -374,3 +374,43 @@ func TestInspectSQLiteInvalidHeader(t *testing.T) {
 		t.Fatalf("reason = %q, want %q", snap.Reason, "invalid_sqlite_header")
 	}
 }
+
+func TestInspectSQLiteWALMutatedAfterWALRead(t *testing.T) {
+	dbPath := filepath.Join(t.TempDir(), "wal-race.db")
+	createRealSQLiteDB(t, dbPath)
+
+	walPath := dbPath + "-wal"
+	if err := os.WriteFile(walPath, []byte("initial-wal-frames"), 0o600); err != nil {
+		t.Fatalf("write initial wal: %v", err)
+	}
+
+	snap := inspectSQLite(dbPath, nil, func() {
+		f, err := os.OpenFile(walPath, os.O_APPEND|os.O_WRONLY, 0o600)
+		if err == nil {
+			_, _ = f.WriteString("-appended-before-closing-bracket")
+			_ = f.Close()
+		}
+	})
+	if snap.State != StateUnobservable {
+		t.Fatalf("state = %s, want %s", snap.State, StateUnobservable)
+	}
+	if snap.Reason != "wal_changed_mid_read" {
+		t.Fatalf("reason = %q, want %q", snap.Reason, "wal_changed_mid_read")
+	}
+}
+
+func TestInspectSQLiteWALAppearedMidRead(t *testing.T) {
+	dbPath := filepath.Join(t.TempDir(), "wal-appeared.db")
+	createRealSQLiteDB(t, dbPath)
+
+	walPath := dbPath + "-wal"
+	snap := inspectSQLite(dbPath, nil, func() {
+		_ = os.WriteFile(walPath, []byte("new-wal-appeared"), 0o600)
+	})
+	if snap.State != StateUnobservable {
+		t.Fatalf("state = %s, want %s", snap.State, StateUnobservable)
+	}
+	if snap.Reason != "wal_changed_mid_read" {
+		t.Fatalf("reason = %q, want %q", snap.Reason, "wal_changed_mid_read")
+	}
+}

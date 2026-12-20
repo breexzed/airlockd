@@ -119,10 +119,10 @@ func inspectFile(path string, midRead func()) (FileSnapshot, []byte) {
 // (<db>-wal) exists on disk, both <db> and <db>-wal are bracket-read and recorded in
 // Sources. Active write locks, hot rollback journals, or mid-read mutations fail closed.
 func InspectSQLite(path string) SQLiteSnapshot {
-	return inspectSQLite(path, nil)
+	return inspectSQLite(path, nil, nil)
 }
 
-func inspectSQLite(path string, midRead func()) SQLiteSnapshot {
+func inspectSQLite(path string, midRead, afterWALRead func()) SQLiteSnapshot {
 	if path == "" {
 		return unobservableSQLite(path, "invalid_path")
 	}
@@ -153,9 +153,10 @@ func inspectSQLite(path string, midRead func()) SQLiteSnapshot {
 	var walSize int64
 	var walDigest string
 	var walSrc *SourceRef
+	var walInfo os.FileInfo
 
 	if walFile, err := os.Open(walPath); err == nil {
-		walRaw, walInfo, walReason := readFileBracketed(walFile, walPath, nil)
+		walRaw, wi, walReason := readFileBracketed(walFile, walPath, nil)
 		_ = walFile.Close()
 		if walReason != "" {
 			if walReason == "file_changed_mid_read" {
@@ -164,14 +165,19 @@ func inspectSQLite(path string, midRead func()) SQLiteSnapshot {
 			return unobservableSQLite(path, walReason)
 		}
 		d, src := hashSource(walPath, walRaw)
-		walSize = walInfo.Size()
+		walInfo = wi
+		walSize = wi.Size()
 		walDigest = d
 		walSrc = &src
 	} else if !isNotExist(err) {
 		return unobservableSQLite(path, reasonFromErr(err, "file_not_found"))
 	}
 
-	// Closing bracket: confirm no writer locked, journaled, or checkpointed <db> mid-read.
+	if afterWALRead != nil {
+		afterWALRead()
+	}
+
+	// Closing bracket: confirm no writer locked, journaled, or mutated <db> or <db>-wal mid-read.
 	if reason := checkPOSIXWriteLock(f.Fd(), sqliteLockStart, sqliteLockLen); reason != "" {
 		return unobservableSQLite(path, reason)
 	}
@@ -183,6 +189,18 @@ func inspectSQLite(path string, midRead func()) SQLiteSnapshot {
 	}
 	if afterWAL, err := f.Stat(); err != nil || afterWAL.Size() != info.Size() || !afterWAL.ModTime().Equal(info.ModTime()) {
 		return unobservableSQLite(path, "file_changed_mid_read")
+	}
+	if walInfo != nil {
+		walAfter, err := os.Stat(walPath)
+		if err != nil || !os.SameFile(walInfo, walAfter) || walAfter.Size() != walInfo.Size() || !walAfter.ModTime().Equal(walInfo.ModTime()) {
+			return unobservableSQLite(path, "wal_changed_mid_read")
+		}
+	} else {
+		if _, err := os.Stat(walPath); err == nil {
+			return unobservableSQLite(path, "wal_changed_mid_read")
+		} else if !isNotExist(err) {
+			return unobservableSQLite(path, reasonFromErr(err, "wal_changed_mid_read"))
+		}
 	}
 
 	hdr, ok := parseSQLiteHeader(raw)

@@ -160,9 +160,11 @@ func TestCheckPolicySeparationAndTriState(t *testing.T) {
 		t.Fatalf("expected policy pass, got %+v", okRes)
 	}
 
-	// Phase 2 must fail on UNOBSERVABLE, FALSE, missing disclosure, and value mismatch.
+	// Phase 2 must fail on UNOBSERVABLE, FALSE, missing disclosure, and value mismatch,
+	// without emitting duplicate failures when a key is repeated in RequiredTrue.
 	failRes := CheckPolicy(verified, VerifyPolicy{
 		RequiredTrue: []string{
+			"proc.memory_limit_set",
 			"proc.memory_limit_set",
 			"config.pii_firewall_enabled",
 			"sqlite.header_valid",

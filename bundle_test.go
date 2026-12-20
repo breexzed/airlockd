@@ -284,4 +284,15 @@ func TestSignReceiptRejectsInvalidInputs(t *testing.T) {
 	if err == nil {
 		t.Fatalf("expected error when expires_at <= issued_at")
 	}
+
+	// Empty observation slice must fail loudly.
+	for _, emptyObs := range [][]Observation{nil, {}} {
+		if _, err := SignReceipt(priv, emptyObs, SignOptions{
+			NodeKeyID: "node-1",
+			IssuedAt:  now,
+			ExpiresAt: now.Add(time.Minute),
+		}); err == nil {
+			t.Fatalf("expected error when signing empty observation slice")
+		}
+	}
 }

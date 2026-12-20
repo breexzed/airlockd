@@ -91,6 +91,9 @@ func SignReceipt(priv ed25519.PrivateKey, obs []Observation, opts SignOptions) (
 	if expiresAt.IsZero() || !expiresAt.After(issuedAt) {
 		return Receipt{}, errors.New("expires_at must be after issued_at")
 	}
+	if len(obs) == 0 {
+		return Receipt{}, errors.New("at least one observation is required")
+	}
 
 	seenKeys := make(map[string]struct{}, len(obs))
 	disclosures := make([]Disclosure, 0, len(obs))
