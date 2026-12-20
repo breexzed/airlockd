@@ -41,4 +41,9 @@ Key architectural decisions only: what was chosen, why, and what was traded off.
 ### Pure Go stdlib for read-only SQLite inspection in `state.go`
 - **Decision:** Inspect SQLite databases in Layer 2 (`state.go`) with pure Go standard library primitives (`O_RDONLY` single-FD read, Linux `fcntl(F_GETLK)` byte-range lock probe, sidecar journal/WAL checks, 100-byte SQLite 3 binary header parse, and SHA-256) rather than adding `modernc.org/sqlite`.
 - **Why:** Keeps `airlockd` zero-dependency and schema-agnostic, physically guarantees `airlockd` cannot create `-wal`/`-shm` sidecars, and avoids the SQLite driver trap where `mode=ro` touches `-shm` on WAL databases while `immutable=1` disables lock checks and risks silent torn reads.
-- **Tradeoff:** `airlockd` cannot execute arbitrary SQL `SELECT` queries against application tables. This aligns with keeping external state inspection format-agnostic; implementation details (lock ranges, WAL/journal handling) will be finalized while building `state.go`.
+- **Tradeoff:** `airlockd` cannot execute arbitrary SQL `SELECT` queries against application tables. This aligns with keeping external state inspection format-agnostic.
+
+### Snapshot `<db>` and `<db>-wal` together on WAL-mode SQLite databases
+- **Decision:** When `<db>-wal` exists on disk, bracket-read both `<db>` and `<db>-wal` strictly `O_RDONLY`, record both files in `Sources` (with `WALSize` and `WALSHA256` on `SQLiteSnapshot`), and probe `<db>-shm` bytes `120..122` (`WAL_WRITE_LOCK` / `WAL_CKPT_LOCK` / `WAL_RECOVER_LOCK`) read-only if `-shm` exists. Still fail closed on hot rollback journals (`<db>-journal`), active write locks, or mid-read mutations.
+- **Why:** Healthy live services in WAL mode keep a non-empty `<db>-wal` between checkpoints. Failing closed on any non-empty `-wal` would make live WAL services report `UNOBSERVABLE` most of the time; observing both files honestly gives complete provenance without assuming anything about checkpoint state or mutating the host.
+- **Tradeoff:** Adds WAL/SHM read-only checks to `state.go` and means downstream verifiers see two `Sources` for a WAL database (`<db>` and `<db>-wal`) rather than one.
