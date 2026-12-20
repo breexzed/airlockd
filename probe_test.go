@@ -143,8 +143,8 @@ func TestProbeMissingPID(t *testing.T) {
 	if snap.State != StateUnobservable {
 		t.Fatalf("state = %s, want %s", snap.State, StateUnobservable)
 	}
-	if snap.Reason != "enoent" {
-		t.Fatalf("reason = %q, want %q", snap.Reason, "enoent")
+	if snap.Reason != "pid_not_found" {
+		t.Fatalf("reason = %q, want %q", snap.Reason, "pid_not_found")
 	}
 	if snap.StartTime != 0 || snap.ExeSHA256 != "" {
 		t.Fatalf("expected empty measurements on UNOBSERVABLE, got StartTime=%d ExeSHA256=%q", snap.StartTime, snap.ExeSHA256)
@@ -207,8 +207,75 @@ func TestProbeMidProbeProcessExit(t *testing.T) {
 	if snap.State != StateUnobservable {
 		t.Fatalf("state = %s, want %s", snap.State, StateUnobservable)
 	}
-	if snap.Reason != "enoent" {
-		t.Fatalf("reason = %q, want %q", snap.Reason, "enoent")
+	if snap.Reason != "pid_exited_mid_probe" {
+		t.Fatalf("reason = %q, want %q", snap.Reason, "pid_exited_mid_probe")
+	}
+}
+
+// TestProbeExeNotAvailable verifies that a still-live process with no /proc/<pid>/exe
+// (such as a kernel thread or zombie) is distinguished from a vanished PID.
+func TestProbeExeNotAvailable(t *testing.T) {
+	procDir := t.TempDir()
+	cgDir := t.TempDir()
+	pidDir := filepath.Join(procDir, "2")
+	if err := os.MkdirAll(pidDir, 0o755); err != nil {
+		t.Fatalf("mkdir pidDir: %v", err)
+	}
+	statLine := "2 (kthreadd) S 0 0 0 0 -1 2129984 0 0 0 0 0 0 0 0 20 0 1 0 1 0 0\n"
+	if err := os.WriteFile(filepath.Join(pidDir, "stat"), []byte(statLine), 0o644); err != nil {
+		t.Fatalf("write stat: %v", err)
+	}
+
+	snap := probeProcess(2, procDir, cgDir, nil)
+	if snap.State != StateUnobservable {
+		t.Fatalf("state = %s, want %s", snap.State, StateUnobservable)
+	}
+	if snap.Reason != "exe_not_available" {
+		t.Fatalf("reason = %q, want %q", snap.Reason, "exe_not_available")
+	}
+}
+
+// TestProbeCgroupLimitNotExposed verifies that missing controller limit files
+// (root cgroup '/' or disabled controller) report "not_exposed" rather than "".
+func TestProbeCgroupLimitNotExposed(t *testing.T) {
+	procDir := t.TempDir()
+	cgDir := t.TempDir()
+	pidDir := filepath.Join(procDir, "5150")
+	if err := os.MkdirAll(pidDir, 0o755); err != nil {
+		t.Fatalf("mkdir pidDir: %v", err)
+	}
+	if err := os.MkdirAll(filepath.Join(cgDir, "app.slice"), 0o755); err != nil {
+		t.Fatalf("mkdir cgDir: %v", err)
+	}
+
+	exeFile := filepath.Join(t.TempDir(), "worker")
+	if err := os.WriteFile(exeFile, []byte("worker-binary"), 0o755); err != nil {
+		t.Fatalf("write exeFile: %v", err)
+	}
+	if err := os.Symlink(exeFile, filepath.Join(pidDir, "exe")); err != nil {
+		t.Fatalf("symlink exe: %v", err)
+	}
+	statLine := "5150 (worker) S 1 1 1 0 -1 4194304 1 0 0 0 0 0 0 0 20 0 1 0 111111 0 0\n"
+	if err := os.WriteFile(filepath.Join(pidDir, "stat"), []byte(statLine), 0o644); err != nil {
+		t.Fatalf("write stat: %v", err)
+	}
+	if err := os.WriteFile(filepath.Join(pidDir, "cgroup"), []byte("0::/app.slice\n"), 0o644); err != nil {
+		t.Fatalf("write cgroup: %v", err)
+	}
+	// Expose memory.max, intentionally omit cpu.max.
+	if err := os.WriteFile(filepath.Join(cgDir, "app.slice", "memory.max"), []byte("max\n"), 0o644); err != nil {
+		t.Fatalf("write memory.max: %v", err)
+	}
+
+	snap := probeProcess(5150, procDir, cgDir, nil)
+	if snap.State != StateTrue {
+		t.Fatalf("state = %s (reason=%q), want %s", snap.State, snap.Reason, StateTrue)
+	}
+	if snap.MemoryMax != "max" {
+		t.Fatalf("MemoryMax = %q, want %q", snap.MemoryMax, "max")
+	}
+	if snap.CPUMax != CgroupLimitNotExposed {
+		t.Fatalf("CPUMax = %q, want %q", snap.CPUMax, CgroupLimitNotExposed)
 	}
 }
 

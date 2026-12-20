@@ -13,6 +13,10 @@ import (
 	"time"
 )
 
+// CgroupLimitNotExposed is set on MemoryMax or CPUMax when the process is observable
+// but the kernel does not expose that controller file (root cgroup '/' or controller disabled).
+const CgroupLimitNotExposed = "not_exposed"
+
 // ProcessSnapshot holds raw, bracketed Linux /proc and cgroup v2 observations for one PID.
 // If any required read fails, races (starttime changes), or points to a deleted binary,
 // State is StateUnobservable and Reason explains why — never zeroed or guessed.
@@ -23,8 +27,8 @@ type ProcessSnapshot struct {
 	ExePath    string      `json:"exe_path,omitempty"`
 	ExeSHA256  string      `json:"exe_sha256,omitempty"`
 	CgroupPath string      `json:"cgroup_path,omitempty"`
-	MemoryMax  string      `json:"memory_max,omitempty"` // numeric bytes or "max"
-	CPUMax     string      `json:"cpu_max,omitempty"`    // e.g. "max 100000"
+	MemoryMax  string      `json:"memory_max,omitempty"` // numeric bytes, "max", or "not_exposed"
+	CPUMax     string      `json:"cpu_max,omitempty"`    // e.g. "max 100000", or "not_exposed"
 	State      TriState    `json:"state"`
 	Reason     string      `json:"reason,omitempty"`
 	Sources    []SourceRef `json:"sources"`
@@ -50,7 +54,7 @@ func probeProcess(pid int, procRoot, cgroupRoot string, midProbe func()) Process
 	// 1. Opening bracket: read /proc/<pid>/stat before any other probe read.
 	rawStatBefore, ref, err := readAndHashFile(statPath)
 	if err != nil {
-		return unobservableSnapshot(pid, reasonFromErr(err), sources)
+		return unobservableSnapshot(pid, reasonFromErr(err, "pid_not_found"), sources)
 	}
 	sources = append(sources, ref)
 
@@ -66,7 +70,7 @@ func probeProcess(pid int, procRoot, cgroupRoot string, midProbe func()) Process
 	// 2. Executable path and SHA-256 fingerprint via /proc/<pid>/exe.
 	exePath, err := os.Readlink(exeLink)
 	if err != nil {
-		return unobservableSnapshot(pid, reasonFromErr(err), sources)
+		return unobservableSnapshot(pid, exeReadReason(err, statPath), sources)
 	}
 	if strings.HasSuffix(exePath, " (deleted)") {
 		return unobservableSnapshot(pid, "exe_deleted", sources)
@@ -74,13 +78,13 @@ func probeProcess(pid int, procRoot, cgroupRoot string, midProbe func()) Process
 
 	exeSHA256, err := streamHashFile(exeLink)
 	if err != nil {
-		return unobservableSnapshot(pid, reasonFromErr(err), sources)
+		return unobservableSnapshot(pid, exeReadReason(err, statPath), sources)
 	}
 
 	// Re-check /proc/<pid>/exe after hashing to catch an unlink/replace mid-hash.
 	exePathAfter, err := os.Readlink(exeLink)
 	if err != nil {
-		return unobservableSnapshot(pid, reasonFromErr(err), sources)
+		return unobservableSnapshot(pid, exeReadReason(err, statPath), sources)
 	}
 	if strings.HasSuffix(exePathAfter, " (deleted)") {
 		return unobservableSnapshot(pid, "exe_deleted", sources)
@@ -97,7 +101,7 @@ func probeProcess(pid int, procRoot, cgroupRoot string, midProbe func()) Process
 	// 3. cgroup v2 path and limits (memory.max, cpu.max).
 	rawCgroup, ref, err := readAndHashFile(cgroupFile)
 	if err != nil {
-		return unobservableSnapshot(pid, reasonFromErr(err), sources)
+		return unobservableSnapshot(pid, reasonFromErr(err, "pid_exited_mid_probe"), sources)
 	}
 	sources = append(sources, ref)
 
@@ -110,23 +114,27 @@ func probeProcess(pid int, procRoot, cgroupRoot string, midProbe func()) Process
 	cgDir := filepath.Join(cgroupRoot, strings.TrimPrefix(cgPath, "/"))
 
 	if val, limRef, err := readOptionalCgroupLimit(filepath.Join(cgDir, "memory.max")); err != nil {
-		return unobservableSnapshot(pid, reasonFromErr(err), sources)
-	} else if limRef != nil {
+		return unobservableSnapshot(pid, reasonFromErr(err, "cgroup_limit_missing"), sources)
+	} else {
 		memMax = val
-		sources = append(sources, *limRef)
+		if limRef != nil {
+			sources = append(sources, *limRef)
+		}
 	}
 
 	if val, limRef, err := readOptionalCgroupLimit(filepath.Join(cgDir, "cpu.max")); err != nil {
-		return unobservableSnapshot(pid, reasonFromErr(err), sources)
-	} else if limRef != nil {
+		return unobservableSnapshot(pid, reasonFromErr(err, "cgroup_limit_missing"), sources)
+	} else {
 		cpuMax = val
-		sources = append(sources, *limRef)
+		if limRef != nil {
+			sources = append(sources, *limRef)
+		}
 	}
 
 	// 4. Closing bracket: re-read /proc/<pid>/stat and require identical starttime.
 	rawStatAfter, ref, err := readAndHashFile(statPath)
 	if err != nil {
-		return unobservableSnapshot(pid, reasonFromErr(err), sources)
+		return unobservableSnapshot(pid, reasonFromErr(err, "pid_exited_mid_probe"), sources)
 	}
 	sources = append(sources, ref)
 
@@ -222,28 +230,45 @@ func streamHashFile(path string) (string, error) {
 }
 
 // readOptionalCgroupLimit reads a cgroup v2 controller file (like memory.max or cpu.max).
-// Missing files (ENOENT, e.g. on root cgroup '/') return ("", nil, nil) without fabricating a value.
+// Missing files (ENOENT, e.g. on root cgroup '/' or when a controller is not delegated)
+// return (CgroupLimitNotExposed, nil, nil) so absence is explicit without fabricating a limit.
 // Permission or read errors return an error so the caller fails closed.
 func readOptionalCgroupLimit(path string) (string, *SourceRef, error) {
 	raw, ref, err := readAndHashFile(path)
 	if err != nil {
 		if errors.Is(err, os.ErrNotExist) {
-			return "", nil, nil
+			return CgroupLimitNotExposed, nil, nil
 		}
 		return "", nil, err
 	}
 	return strings.TrimSpace(string(raw)), &ref, nil
 }
 
-func reasonFromErr(err error) string {
+func isNotExist(err error) bool {
+	return errors.Is(err, os.ErrNotExist) || errors.Is(err, syscall.ENOENT) || errors.Is(err, syscall.ESRCH)
+}
+
+func reasonFromErr(err error, notExistReason string) string {
 	switch {
-	case errors.Is(err, os.ErrNotExist), errors.Is(err, syscall.ENOENT), errors.Is(err, syscall.ESRCH):
-		return "enoent"
+	case isNotExist(err):
+		return notExistReason
 	case errors.Is(err, os.ErrPermission), errors.Is(err, syscall.EACCES), errors.Is(err, syscall.EPERM):
 		return "eacces"
 	default:
 		return "read_error"
 	}
+}
+
+// exeReadReason distinguishes a process that exited mid-probe from a still-live process
+// with no userspace executable (such as a kernel thread or zombie).
+func exeReadReason(err error, statPath string) string {
+	if isNotExist(err) {
+		if _, statErr := os.Stat(statPath); statErr != nil && isNotExist(statErr) {
+			return "pid_exited_mid_probe"
+		}
+		return "exe_not_available"
+	}
+	return reasonFromErr(err, "exe_not_available")
 }
 
 func unobservableSnapshot(pid int, reason string, sources []SourceRef) ProcessSnapshot {
